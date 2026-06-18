@@ -380,6 +380,28 @@ if (!empty($schoolFilter)) {
         }
     }
     
+    // CRITICAL FIX: the school is authoritatively stored on transfer_requests
+    // (current_school_id -> schools.name, plus a denormalised current_school text
+    // column on some generations). Without these, filtering by an existing school
+    // returned zero users - and combining it with any other facet zeroed out the
+    // whole multi-filter result.
+    if ($hasTransferRequestsTable) {
+        if ($hasSchoolsTable && columnExistsCheck($pdo, 'transfer_requests', 'current_school_id')) {
+            $schoolConditions[] = "EXISTS (SELECT 1 FROM transfer_requests tr JOIN schools s ON tr.current_school_id = s.id WHERE tr.user_id = u.id AND s.name LIKE ?)";
+            $params[] = '%' . $schoolFilter . '%';
+        }
+        if (columnExistsCheck($pdo, 'transfer_requests', 'current_school')) {
+            $schoolConditions[] = "EXISTS (SELECT 1 FROM transfer_requests tr WHERE tr.user_id = u.id AND tr.current_school LIKE ?)";
+            $params[] = '%' . $schoolFilter . '%';
+        }
+    }
+    
+    // Denormalised school column directly on users
+    if (columnExistsCheck($pdo, 'users', 'current_school')) {
+        $schoolConditions[] = "u.current_school LIKE ?";
+        $params[] = '%' . $schoolFilter . '%';
+    }
+    
     if (!empty($schoolConditions)) {
         $whereConditions[] = "(" . implode(' OR ', $schoolConditions) . ")";
     }
@@ -490,11 +512,30 @@ if (empty($availableSubjects)) {
     }
 }
 
-// Get unique schools for filter - FIXED: Use table existence check
+// Get unique schools for filter - FIXED: Use table existence check.
+// Prefer the canonical `schools` table (this is what transfer_requests reference),
+// then fall back to profiles/users text columns, so the suggestions list is never
+// empty just because schools are stored as IDs on transfer_requests.
 $availableSchools = [];
-if ($hasProfilesTable) {
+if ($hasSchoolsTable) {
     try {
-        $schoolsStmt = $pdo->query("SELECT DISTINCT current_school FROM profiles WHERE current_school IS NOT NULL AND current_school != '' ORDER BY current_school LIMIT 100");
+        $schoolsStmt = $pdo->query("SELECT DISTINCT name FROM schools WHERE name IS NOT NULL AND name != '' ORDER BY name LIMIT 500");
+        $availableSchools = $schoolsStmt->fetchAll(PDO::FETCH_COLUMN);
+    } catch (Exception $e) {
+        // Table might not exist
+    }
+}
+if (empty($availableSchools) && $hasProfilesTable && columnExistsCheck($pdo, 'profiles', 'current_school')) {
+    try {
+        $schoolsStmt = $pdo->query("SELECT DISTINCT current_school FROM profiles WHERE current_school IS NOT NULL AND current_school != '' ORDER BY current_school LIMIT 500");
+        $availableSchools = $schoolsStmt->fetchAll(PDO::FETCH_COLUMN);
+    } catch (Exception $e) {
+        // Table might not exist
+    }
+}
+if (empty($availableSchools) && $hasTransferRequestsTable && columnExistsCheck($pdo, 'transfer_requests', 'current_school')) {
+    try {
+        $schoolsStmt = $pdo->query("SELECT DISTINCT current_school FROM transfer_requests WHERE current_school IS NOT NULL AND current_school != '' ORDER BY current_school LIMIT 500");
         $availableSchools = $schoolsStmt->fetchAll(PDO::FETCH_COLUMN);
     } catch (Exception $e) {
         // Table might not exist

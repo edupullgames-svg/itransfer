@@ -264,6 +264,14 @@ try {
         if ($hasProfiles && $pCol['current_school']) {
             $profileSchoolExpr = "(SELECT GROUP_CONCAT(p.current_school) FROM profiles p WHERE p.user_id = u.id)";
         }
+        // Transfer-request-based school name (authoritative for many users) so that
+        // typing a school into the search box also finds people by their school.
+        $transferSchoolExpr = null;
+        if ($hasTransferRequests && $hasSchools && columnExists($pdo, 'transfer_requests', 'current_school_id')) {
+            $transferSchoolExpr = "(SELECT GROUP_CONCAT(s.name) FROM transfer_requests tr JOIN schools s ON tr.current_school_id = s.id WHERE tr.user_id = u.id)";
+        } elseif ($hasTransferRequests && columnExists($pdo, 'transfer_requests', 'current_school')) {
+            $transferSchoolExpr = "(SELECT GROUP_CONCAT(tr.current_school) FROM transfer_requests tr WHERE tr.user_id = u.id)";
+        }
 
         foreach ($tokens as $token) {
             $like = '%' . $token . '%';
@@ -274,6 +282,10 @@ try {
             }
             if ($profileSchoolExpr !== null) {
                 $tokenParts[] = "$profileSchoolExpr LIKE ?";
+                $params[] = $like;
+            }
+            if ($transferSchoolExpr !== null) {
+                $tokenParts[] = "$transferSchoolExpr LIKE ?";
                 $params[] = $like;
             }
             // Each token must match at least one field (OR), and tokens are
@@ -469,7 +481,7 @@ try {
     };
 
     $buildSchool = function ($school) use (
-        $hasProfiles, $pCol, $hasSchools, $uCol, &$params
+        $hasProfiles, $pCol, $hasSchools, $hasTransferRequests, $uCol, $pdo, &$params
     ) {
         $like = '%' . $school . '%';
         $or = [];
@@ -484,6 +496,27 @@ try {
         if ($uCol['current_school']) {
             $or[] = "u.current_school LIKE ?";
             $params[] = $like;
+        }
+        // CRITICAL FIX: the school a teacher works at is captured on the
+        // transfer_requests row (current_school_id -> schools.name, and on some
+        // generations a denormalised current_school text column). The matching
+        // engine treats transfer_requests as the authoritative source for school,
+        // but this filter previously ignored it entirely - so filtering by a school
+        // that genuinely exists returned ZERO users. Mirror the region builder and
+        // search transfer_requests as well.
+        if ($hasTransferRequests) {
+            if ($hasSchools && columnExists($pdo, 'transfer_requests', 'current_school_id')) {
+                $or[] = "EXISTS (SELECT 1 FROM transfer_requests tr JOIN schools s ON tr.current_school_id = s.id WHERE tr.user_id = u.id AND s.name LIKE ?)";
+                $params[] = $like;
+            }
+            if (columnExists($pdo, 'transfer_requests', 'current_school')) {
+                $or[] = "EXISTS (SELECT 1 FROM transfer_requests tr WHERE tr.user_id = u.id AND tr.current_school LIKE ?)";
+                $params[] = $like;
+            }
+            if ($hasSchools && columnExists($pdo, 'transfer_requests', 'desired_school_id')) {
+                $or[] = "EXISTS (SELECT 1 FROM transfer_requests tr JOIN schools s ON tr.desired_school_id = s.id WHERE tr.user_id = u.id AND s.name LIKE ?)";
+                $params[] = $like;
+            }
         }
         return !empty($or) ? '(' . implode(' OR ', $or) . ')' : null;
     };
@@ -581,13 +614,19 @@ try {
         $subjectsSQL = "NULL as teaching_subjects_list";
     }
 
-    // School display name
+    // School display name. Prefer profiles, then the denormalised users column,
+    // then fall back to the transfer_requests row (authoritative for many users
+    // whose school is only recorded against their transfer request).
     if ($hasProfiles && $hasSchools && $pCol['current_school_id']) {
         $schoolSQL = "(SELECT s.name FROM profiles p JOIN schools s ON p.current_school_id = s.id WHERE p.user_id = u.id LIMIT 1) as school_name";
     } elseif ($hasProfiles && $pCol['current_school']) {
         $schoolSQL = "(SELECT p.current_school FROM profiles p WHERE p.user_id = u.id LIMIT 1) as school_name";
     } elseif ($uCol['current_school']) {
         $schoolSQL = "u.current_school as school_name";
+    } elseif ($hasTransferRequests && $hasSchools && columnExists($pdo, 'transfer_requests', 'current_school_id')) {
+        $schoolSQL = "(SELECT s.name FROM transfer_requests tr JOIN schools s ON tr.current_school_id = s.id WHERE tr.user_id = u.id ORDER BY (tr.status = 'active') DESC LIMIT 1) as school_name";
+    } elseif ($hasTransferRequests && columnExists($pdo, 'transfer_requests', 'current_school')) {
+        $schoolSQL = "(SELECT tr.current_school FROM transfer_requests tr WHERE tr.user_id = u.id ORDER BY (tr.status = 'active') DESC LIMIT 1) as school_name";
     } else {
         $schoolSQL = "NULL as school_name";
     }
